@@ -5,6 +5,11 @@ on:
   schedule:
     - cron: '0 19 * * *'      # UTC 19:00 = 北京时间 03:00
   workflow_dispatch:
+    inputs:
+      sync_upstream:
+        description: '构建前先合并上游 concord-net/FlClash main（手动触发默认不合并）'
+        type: boolean
+        default: false
 
 concurrency:
   group: custom-build
@@ -14,8 +19,7 @@ permissions:
   contents: write
 
 env:
-  FLUTTER_VERSION: '3.47.6'
-  GO_VERSION: '1.27.1'
+  UPSTREAM_REPO: 'https://github.com/concord-net/FlClash.git'
   PYTHONUTF8: '1'
   PYTHONIOENCODING: 'utf-8'
 
@@ -29,28 +33,99 @@ jobs:
         with:
           fetch-depth: 0
           submodules: recursive
+          # 若仓库配置了带 repo + workflow 权限的 Secret `SYNC_TOKEN`，
+          # 即使上游修改了 .github/workflows/* 也能自动回推 origin/main；
+          # 未配置时自动使用默认 GITHUB_TOKEN，且回推受限时不会中断构建。
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
 
-      - name: Sync upstream (schedule only)
-        if: github.event_name == 'schedule'
+      - name: Enable git long paths
+        run: git config --global core.longpaths true
+
+      - name: Sync upstream
+        id: sync
+        if: github.event_name == 'schedule' || inputs.sync_upstream == true
         shell: bash
         run: |
+          set -euo pipefail
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/chen08209/FlClash.git 2>/dev/null || true
-          git fetch upstream main
-          if git merge --no-edit upstream/main; then
-            echo "upstream merged"
-            git push origin HEAD:main
+
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream "${{ env.UPSTREAM_REPO }}"
           else
-            echo "merge conflict, keep current branch and build anyway" >&2
-            git merge --abort || true
+            git remote add upstream "${{ env.UPSTREAM_REPO }}"
           fi
+
+          git fetch upstream main
+
+          ahead=$(git rev-list --count HEAD..upstream/main)
+          if [ "$ahead" -eq 0 ]; then
+            echo "已是上游最新提交，无需合并"
+            echo "status=up-to-date" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "上游领先 $ahead 个提交，开始合并..."
+          if git merge --no-edit upstream/main; then
+            echo "上游合并成功，尝试回推 origin/main..."
+            if git push origin HEAD:main; then
+              echo "已同步回推 origin/main"
+              echo "status=merged-and-pushed" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::回推 origin/main 被拒绝（通常因上游改动了 .github/workflows/* 且未配置带 workflow 权限的 SYNC_TOKEN Secret）。本次仍将使用本地已合并的上游最新代码继续构建与发布。"
+              echo "status=merged-local-only" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "::warning::合并上游出现冲突，已中止合并并沿用当前分支继续构建"
+            git merge --abort || true
+            echo "status=conflict-skipped" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Refresh submodules
+        shell: bash
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --recursive
+
+      # 自动从上游 .github/workflows/build.yaml 解析 Flutter / Go 版本，
+      # 跟随上游升级，避免写死旧版本导致构建失败。
+      - name: Resolve upstream toolchain & build metadata
+        id: meta
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, pathlib, re, subprocess
+
+          build_yaml = pathlib.Path(".github/workflows/build.yaml").read_text(encoding="utf-8")
+
+          def pick(key, fallback):
+              m = re.search(rf"^\s*{key}:\s*['\"]?([^'\"\s#]+)", build_yaml, re.M)
+              return m.group(1) if m else fallback
+
+          flutter_ver = pick("FLUTTER_VERSION", "3.50.1")
+          go_ver = pick("GO_VERSION", "1.27.1")
+
+          pubspec = pathlib.Path("pubspec.yaml").read_text(encoding="utf-8")
+          m_ver = re.search(r"^\s*version:\s*([^\s#]+)", pubspec, re.M)
+          app_ver = m_ver.group(1) if m_ver else "unknown"
+
+          sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+          print(f"Resolved: Flutter={flutter_ver}, Go={go_ver}, App={app_ver}, Commit={sha}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"flutter={flutter_ver}\n")
+              f.write(f"go={go_ver}\n")
+              f.write(f"app_version={app_ver}\n")
+              f.write(f"commit={sha}\n")
+          PY
 
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: core/go.sum
+          go-version: ${{ steps.meta.outputs.go }}
+          cache-dependency-path: |
+            core/go.sum
+            plugins/setup/setup_hooks/lib/src/go_builder.dart
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
@@ -65,17 +140,8 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
+          flutter-version: ${{ steps.meta.outputs.flutter }}
           cache: true
-
-      - name: Enable git long paths
-        run: git config --global core.longpaths true
-
-      - name: Refresh submodules
-        shell: bash
-        run: |
-          git submodule sync --recursive
-          git submodule update --init --recursive
 
       - name: Apply custom features
         run: python scripts/apply_custom.py
@@ -84,7 +150,7 @@ jobs:
         shell: bash
         run: |
           bundle=core/Clash.Meta/component/ca/ca-certificates.crt
-          if [ ! -f "$bundle" ]; then
+          if [ ! -s "$bundle" ]; then
             mkdir -p "$(dirname "$bundle")"
             curl -fsSL --retry 3 -o "$bundle" https://curl.se/ca/cacert.pem
           fi
@@ -94,8 +160,19 @@ jobs:
           flutter --version
           flutter pub get
 
+      # 仅阻断真正的编译/类型错误，避免上游 Dart lint 升级导致误报；
+      # 在耗时较长的原生编译之前先快速确认自定义功能与上游代码完全兼容。
+      - name: Analyze custom modules & patched files
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib/custom lib/main.dart lib/providers/action.dart lib/views/tools.dart
+
       - name: Build
-        run: dart setup.dart windows --env stable -v
+        shell: bash
+        run: |
+          if [ -f tool/package.dart ]; then
+            dart tool/package.dart windows --env stable -v
+          else
+            dart setup.dart windows --env stable -v
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -116,16 +193,21 @@ jobs:
           if-no-files-found: warn
           overwrite: true
 
-      # artifact 下载要走鉴权、还限速；打成 zip 发到固定 tag 的 release，
+      # artifact 下载要走鉴权、还限速；打成固定名称 zip 发到固定 tag 的 release，
       # 就能用公开镜像直连拉（例如 https://ghfast.top/<release 地址>）
-      - name: Pack hotfiles
+      - name: Pack release zips (hotfiles + portable)
         shell: pwsh
         run: |
           $src = "build/windows/x64/runner/Release"
           New-Item -ItemType Directory -Force -Path out | Out-Null
           Compress-Archive -Path "$src/FlClash.exe","$src/data/app.so","$src/data/icudtl.dat" `
             -DestinationPath out/hotfiles.zip -Force
-          Get-Item out/hotfiles.zip | Select-Object Name, Length
+
+          $portable = Get-ChildItem -Path dist -Filter "*windows*.zip" | Select-Object -First 1
+          if ($portable) {
+            Copy-Item -Path $portable.FullName -Destination out/portable.zip -Force
+          }
+          Get-ChildItem out | Select-Object Name, Length
 
       - name: Publish hotfiles to release
         uses: softprops/action-gh-release@v2
@@ -133,9 +215,16 @@ jobs:
           tag_name: custom-latest
           name: custom build (latest)
           body: |
-            自动构建产物（跟随上游 main + 自定义功能）。
-            hotfiles.zip 用于就地升级：FlClash.exe + data/app.so + data/icudtl.dat
-            镜像下载示例：https://ghfast.top/https://github.com/MARYCOMPLEX/FlClash/releases/download/custom-latest/hotfiles.zip
-          files: out/hotfiles.zip
+            自动构建产物（跟随上游 `concord-net/FlClash` main + 自定义功能）。
+            - 版本：`${{ steps.meta.outputs.app_version }}`（commit `${{ steps.meta.outputs.commit }}`）
+            - 工具链：Flutter `${{ steps.meta.outputs.flutter }}` / Go `${{ steps.meta.outputs.go }}`
+            - 上游同步状态：`${{ steps.sync.outputs.status || 'manual-no-sync' }}`
+
+            **下载说明：**
+            - `hotfiles.zip`：就地热更新包（`FlClash.exe` + `data/app.so` + `data/icudtl.dat`，同一 Flutter 主版本内可直接覆盖）
+              镜像示例：`https://ghfast.top/https://github.com/MARYCOMPLEX/FlClash/releases/download/custom-latest/hotfiles.zip`
+            - `portable.zip`：完整便携包（当上游升级 Flutter 或原生 DLL 时，请用此包全量更新）
+              镜像示例：`https://ghfast.top/https://github.com/MARYCOMPLEX/FlClash/releases/download/custom-latest/portable.zip`
+          files: out/*.zip
           prerelease: true
           make_latest: false

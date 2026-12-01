@@ -19,6 +19,7 @@
 """
 
 import pathlib
+import re
 import sys
 
 for stream in (sys.stdout, sys.stderr):
@@ -41,18 +42,27 @@ CUSTOM_FILES = [
 ]
 
 # ---------- main.dart：启动统计服务 ----------
-IMPORT_LINE = "import 'custom/traffic_stats.dart';"
-IMPORT_ANCHOR = "import 'common/window.dart';"
-CALL_LINE = "        unawaited(startTrafficStats());"
-CALL_ANCHOR = "        final container = await bootstrap.init(version);"
+MAIN_IMPORT_LINE = "import 'custom/traffic_stats.dart';"
+MAIN_IMPORT_ANCHORS = (
+    "import 'common/window.dart';",
+    "import 'bootstrap.dart';",
+    "import 'application.dart';",
+)
+MAIN_CALL_MARKER = "unawaited(startTrafficStats());"
+MAIN_CALL_PATTERNS = (
+    # 优先放在 bootstrap.init(...) 之后，保持与所在代码块相同缩进
+    (r"^([ \t]*final container = await bootstrap\.init\([^)]*\);)$", "after"),
+    (r"^([ \t]*runApp\()$", "before"),
+)
 
 # ---------- action.dart：import core_hooks ----------
 ACTION_IMPORT_LINE = "import 'package:fl_clash/custom/core_hooks.dart';"
 # 上游不同版本 import 区不一样，给多个候选，取第一个存在的（同步上游不至于挂）
 ACTION_IMPORT_ANCHORS = (
-    "import 'package:fl_clash/common/system_dns.dart';",
     "import 'package:fl_clash/common/mitm_module.dart';",
     "import 'package:fl_clash/core/core.dart';",
+    "import 'package:fl_clash/common/common.dart';",
+    "import 'package:fl_clash/state.dart';",
 )
 
 # ---------- setup.dart：配置下发前跑 hooks ----------
@@ -63,8 +73,11 @@ ACTION_IMPORT_ANCHORS = (
 # Dart 不看缩进，锚在 handleEvaluate 那一行会让插入的语句仍落在 if 块里，
 # 于是"没给 profile 挂 JS 覆写脚本"时整块跳过，hook 永远不执行（lastRun 恒为 null）。
 # 换成 if 块之后的独立语句做锚点，保证无条件执行。
-SETUP_ANCHOR = "    final directory = await appPath.profilesPath;"
-SETUP_LINE = "    rawConfig = await applyCoreHooks(rawConfig);"
+SETUP_MARKER = "rawConfig = await applyCoreHooks(rawConfig);"
+SETUP_PATTERNS = (
+    (r"^([ \t]*final directory = await appPath\.profilesPath;)$", "after"),
+    (r"^([ \t]*final res = await makeRealProfileTask\()$", "before"),
+)
 
 # ---------- tools.dart：菜单入口 ----------
 TOOLS_IMPORT_LINES = (
@@ -76,11 +89,15 @@ TOOLS_IMPORT_ANCHORS = (
     "import 'package:fl_clash/widgets/widgets.dart';",
     "import 'config/advanced.dart';",
 )
-TOOLS_ITEM_LINES = (
-    "        const _CoreHooksItem(),",
-    "        const _TrafficStatsItem(),",
+TOOLS_ITEM_MARKERS = (
+    "const _CoreHooksItem(),",
+    "const _TrafficStatsItem(),",
 )
-TOOLS_ITEM_ANCHOR = "        const _GeneralItem(),"
+TOOLS_ITEM_PATTERNS = (
+    r"^([ \t]*const _GeneralItem\(\),)$",
+    r"^([ \t]*const _AdvancedConfigItem\(\),)$",
+    r"^([ \t]*const _BackupItem\(\),)$",
+)
 
 TOOLS_CLASSES = """
 
@@ -125,6 +142,23 @@ def pick_anchor(text, anchors, what):
     fail(what + " 找不到任何可用锚点：" + " | ".join(anchors))
 
 
+def insert_by_patterns(text, patterns, line_body, what):
+    """按正则候选列表定位并自动继承所在行的缩进。"""
+    for pattern, position in patterns:
+        match = re.search(pattern, text, re.M)
+        if not match:
+            continue
+        matched_line = match.group(1)
+        indent = matched_line[: len(matched_line) - len(matched_line.lstrip(" \t"))]
+        injected = indent + line_body
+        if position == "after":
+            replacement = matched_line + "\n" + injected
+        else:
+            replacement = injected + "\n" + matched_line
+        return text[: match.start()] + replacement + text[match.end() :]
+    fail(what + " 找不到任何可用注入锚点")
+
+
 def ensure_custom_files():
     missing = [f for f in CUSTOM_FILES if not (ROOT / f).exists()]
     if missing:
@@ -137,15 +171,14 @@ def patch_main():
         fail("找不到 lib/main.dart")
     text = MAIN.read_text(encoding="utf-8")
     changed = False
-    if IMPORT_LINE not in text:
-        if IMPORT_ANCHOR not in text:
-            fail("main.dart 找不到 import 锚点：" + IMPORT_ANCHOR)
-        text = text.replace(IMPORT_ANCHOR, IMPORT_ANCHOR + "\n" + IMPORT_LINE, 1)
+    if MAIN_IMPORT_LINE not in text:
+        anchor = pick_anchor(text, MAIN_IMPORT_ANCHORS, "main.dart import")
+        text = text.replace(anchor, anchor + "\n" + MAIN_IMPORT_LINE, 1)
         changed = True
-    if CALL_LINE.strip() not in text:
-        if CALL_ANCHOR not in text:
-            fail("main.dart 找不到初始化锚点：" + CALL_ANCHOR)
-        text = text.replace(CALL_ANCHOR, CALL_ANCHOR + "\n" + CALL_LINE, 1)
+    if MAIN_CALL_MARKER not in text:
+        text = insert_by_patterns(
+            text, MAIN_CALL_PATTERNS, MAIN_CALL_MARKER, "main.dart 初始化"
+        )
         changed = True
     if changed:
         MAIN.write_text(text, encoding="utf-8")
@@ -162,9 +195,7 @@ def patch_action():
         print("lib/providers/action.dart 已是最新")
         return
     anchor = pick_anchor(text, ACTION_IMPORT_ANCHORS, "action.dart")
-    text = text.replace(
-        anchor, anchor + "\n" + ACTION_IMPORT_LINE, 1
-    )
+    text = text.replace(anchor, anchor + "\n" + ACTION_IMPORT_LINE, 1)
     ACTION.write_text(text, encoding="utf-8")
     print("已注入 lib/providers/action.dart")
 
@@ -173,12 +204,10 @@ def patch_setup():
     if not SETUP.exists():
         fail("找不到 lib/providers/actions/setup.dart")
     text = SETUP.read_text(encoding="utf-8")
-    if SETUP_LINE.strip() in text:
+    if SETUP_MARKER in text:
         print("lib/providers/actions/setup.dart 已是最新")
         return
-    if SETUP_ANCHOR not in text:
-        fail("setup.dart 找不到锚点：" + SETUP_ANCHOR)
-    text = text.replace(SETUP_ANCHOR, SETUP_ANCHOR + "\n" + SETUP_LINE, 1)
+    text = insert_by_patterns(text, SETUP_PATTERNS, SETUP_MARKER, "setup.dart")
     SETUP.write_text(text, encoding="utf-8")
     print("已注入 lib/providers/actions/setup.dart（内核 Hook 生效点）")
 
@@ -191,15 +220,14 @@ def patch_tools():
 
     for line in TOOLS_IMPORT_LINES:
         if line not in text:
-            anchor = pick_anchor(text, TOOLS_IMPORT_ANCHORS, "tools.dart")
+            anchor = pick_anchor(text, TOOLS_IMPORT_ANCHORS, "tools.dart import")
             text = text.replace(anchor, anchor + "\n" + line, 1)
             changed = True
 
-    for line in TOOLS_ITEM_LINES:
-        if line.strip() not in text:
-            if TOOLS_ITEM_ANCHOR not in text:
-                fail("tools.dart 找不到菜单锚点：" + TOOLS_ITEM_ANCHOR)
-            text = text.replace(TOOLS_ITEM_ANCHOR, line + "\n" + TOOLS_ITEM_ANCHOR, 1)
+    item_patterns = [(p, "before") for p in TOOLS_ITEM_PATTERNS]
+    for marker in TOOLS_ITEM_MARKERS:
+        if marker not in text:
+            text = insert_by_patterns(text, item_patterns, marker, "tools.dart 菜单")
             changed = True
 
     if "_CoreHooksItem extends StatelessWidget" not in text:
@@ -213,6 +241,24 @@ def patch_tools():
         print("lib/views/tools.dart 已是最新")
 
 
+def verify_patches():
+    checks = [
+        (MAIN, MAIN_IMPORT_LINE),
+        (MAIN, MAIN_CALL_MARKER),
+        (ACTION, ACTION_IMPORT_LINE),
+        (SETUP, SETUP_MARKER),
+        (TOOLS, TOOLS_IMPORT_LINES[0]),
+        (TOOLS, TOOLS_IMPORT_LINES[1]),
+        (TOOLS, TOOLS_ITEM_MARKERS[0]),
+        (TOOLS, TOOLS_ITEM_MARKERS[1]),
+    ]
+    for path, marker in checks:
+        count = path.read_text(encoding="utf-8").count(marker)
+        if count != 1:
+            fail(f"自检失败：{path.relative_to(ROOT)} 中 `{marker}` 出现 {count} 次（预期 1 次）")
+    print("注入自检通过：4 个目标文件全部精确命中")
+
+
 def main():
     print("工作目录：%s" % ROOT)
     ensure_custom_files()
@@ -220,6 +266,7 @@ def main():
     patch_action()
     patch_setup()
     patch_tools()
+    verify_patches()
     print("完成：内核 Hook（工具 → 内核 Hook）+ 流量统计 + 网页版 18999")
 
 
