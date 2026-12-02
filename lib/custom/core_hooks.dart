@@ -89,7 +89,8 @@ class CoreHooks {
   File? _file;
   bool _loaded = false;
 
-  static const String defaultScript = '''// 约定：脚本必须定义 main(config)，config 是即将下发的内核配置（JS 对象），改完 return 回去。
+  static const String defaultScript =
+      '''// 约定：脚本必须定义 main(config)，config 是即将下发的内核配置（JS 对象），改完 return 回去。
 // 运行在 QuickJS 里（rust 侧 ctx.eval(script) 后调用 main(config)），顶层写 return 会报
 // "return not in a function"。
 // 这条默认 hook：把 Google 遥测上报端点直接拒绝，避免 Antigravity 的
@@ -235,17 +236,41 @@ function main(config) {
     return lines;
   }
 
-  CoreHook createHook({String? label}) {
+  CoreHook createHook({String? label, String? script}) {
     final hook = CoreHook(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
       label: label ?? '新 Hook',
-      script: defaultScript,
+      script: script ?? defaultScript,
       order: hooks.length,
     );
     hooks.add(hook);
     revision.value++;
     unawaited(save());
     return hook;
+  }
+
+  Future<CoreHook> saveHook({
+    CoreHook? existing,
+    required String label,
+    required String script,
+  }) async {
+    final normalized = label.trim().isEmpty ? '未命名' : label.trim();
+    final target =
+        existing ??
+        CoreHook(
+          id: DateTime.now().microsecondsSinceEpoch.toString(),
+          label: normalized,
+          script: script,
+          order: hooks.length,
+        );
+    target.label = normalized;
+    target.script = script;
+    if (existing == null) {
+      hooks.add(target);
+    }
+    revision.value++;
+    await save();
+    return target;
   }
 
   void removeHook(String id) {
